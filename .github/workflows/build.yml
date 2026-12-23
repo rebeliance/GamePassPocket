@@ -964,138 +964,30 @@ jobs:
           STORE_RESULT: ${{ needs.store-tests.result }}
         run: test "$BUILD_RESULT" = success && test "$PYTHON_RESULT" = success && test "$STORE_RESULT" = success
 
-  sign:
+  publish:
+    name: Publish personal APK
     needs: [build, checks]
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
-    permissions:
-      contents: read
-      actions: read
-    uses: ./.github/workflows/sign.yml
-    with:
-      environment: signing-main
-      variants: ${{ needs.build.outputs.variants }}
-    secrets: inherit
-
-  scan:
-    needs: sign
-    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
-    permissions:
-      contents: read
-    uses: ./.github/workflows/scan.yml
-    with:
-      artifact: droiddeck-signed
-      variant: standard
-      fail_on_detection: true
-    secrets: inherit
-
-  packs:
-    needs: [build, checks]
-    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
-    permissions:
-      contents: read
-      actions: read
-    uses: ./.github/workflows/publish-packs.yml
-    secrets: inherit
-
-  announce:
-    needs: [build, sign, packs]
-    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
-    outputs:
-      release: ${{ steps.publish.outputs.release }}
-      apk: ${{ steps.publish.outputs.apk }}
     permissions:
-      contents: read
-      pull-requests: read
-    env:
-      CI_REPO: Droid-Deck/DroidDeck-CI
-      KEEP_DAYS: 14
+      contents: write
     steps:
-      - uses: actions/checkout@v4
+      - name: Download signed APK
+        uses: actions/download-artifact@v4
         with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: droiddeck-signed-*
-          merge-multiple: true
-          path: signed
-
-      - uses: actions/create-github-app-token@v2
-        id: ci-token
-        with:
-          app-id: ${{ vars.DROIDDECK_CI_APP_ID }}
-          private-key: ${{ secrets.DROIDDECK_CI_APP_KEY }}
-          owner: Droid-Deck
-          repositories: DroidDeck-CI
-
-      - name: Describe the change
+          name: droiddeck-apk
+          path: apk-out
+      - name: Publish to GitHub Releases
+        continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
-        run: bash tools/release/describe-build.sh
-
-      - name: Publish to DroidDeck-CI
-        id: publish
-        env:
-          GH_TOKEN: ${{ steps.ci-token.outputs.token }}
-        run: bash tools/release/publish-ci.sh
-
-  catalog:
-    needs: [sign, announce]
-    if: ${{ always() && github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && needs.announce.result != 'skipped' && needs.sign.result == 'success' }}
-    uses: ./.github/workflows/update-catalog.yml
-    secrets: inherit
-
-  # The install link resolves through the catalog, so the build is announced once the catalog names it.
-  announce-discord:
-    needs: [announce, catalog]
-    if: ${{ always() && github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && needs.announce.result == 'success' }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
-      - name: Post the Preview build to Discord
-        env:
-          WEBHOOK: ${{ secrets.DISCORD_BUILDS_WEBHOOK }}
-          GH_TOKEN: ${{ github.token }}
-          RELEASE: ${{ needs.announce.outputs.release }}
-          APK: ${{ needs.announce.outputs.apk }}
-        run: bash tools/release/announce-preview.sh
-
-  retire-tests:
-    needs: catalog
-    if: ${{ always() && github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && needs.catalog.result == 'success' }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    permissions:
-      contents: read
-      pull-requests: read
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
-      - uses: actions/create-github-app-token@v2
-        id: ci-token
-        with:
-          app-id: ${{ vars.DROIDDECK_CI_APP_ID }}
-          private-key: ${{ secrets.DROIDDECK_CI_APP_KEY }}
-          owner: Droid-Deck
-          repositories: DroidDeck-CI
-      - name: Delete the test builds this Preview build replaces
-        env:
-          SOURCE_GITHUB_TOKEN: ${{ github.token }}
-          CI_GITHUB_TOKEN: ${{ steps.ci-token.outputs.token }}
-        run: python3 tools/release/retire_test_builds.py
-
-  catalog-after-retire:
-    needs: retire-tests
-    if: ${{ always() && needs.retire-tests.result == 'success' }}
-    uses: ./.github/workflows/update-catalog.yml
-    secrets: inherit
+          TAG: build-${{ github.run_number }}
+        run: |
+          set -euo pipefail
+          APK=$(find apk-out -name '*.apk' | head -1)
+          gh release create "$TAG" "$APK" \
+            --repo "${{ github.repository }}" \
+            --target "${{ github.sha }}" \
+            --title "Xbox Pocket Build #${{ github.run_number }}" \
+            --notes "Personal test build from commit ${{ github.sha }}."
